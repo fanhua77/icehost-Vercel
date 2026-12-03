@@ -217,6 +217,15 @@ def parse_expiry_dt(value: str | None) -> datetime | None:
     return None
 
 
+def _panel_now(*, tz_offset_h: int = PANEL_TZ_OFFSET_H) -> datetime:
+    """面板时区（``PANEL_TZ_OFFSET_H``）的「现在」，朴素 datetime（不带 tzinfo）。
+
+    单独抽出来是为了让离线验算能冻结时钟（patch 这一个函数即可），
+    也为了让「剩余小时数」与「是否已到期」永远用同一个时间口径。
+    """
+    return datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(hours=tz_offset_h)
+
+
 def _hours_until(before: str | None, now: datetime | None = None,
                  *, tz_offset_h: int = PANEL_TZ_OFFSET_H) -> float | None:
     """距到期还有多少小时（负数=已过期）；读不到到期时间返回 ``None``。
@@ -230,7 +239,7 @@ def _hours_until(before: str | None, now: datetime | None = None,
     if b is None:
         return None
     if now is None:
-        now = datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(hours=tz_offset_h)
+        now = _panel_now(tz_offset_h=tz_offset_h)
     return (b - now).total_seconds() / 3600
 
 
@@ -338,16 +347,22 @@ def looks_logged_out(url: str, page_source: str, has_password_field: bool) -> bo
     return any(m in low for m in LOGIN_MARKERS)
 
 
-def _expired_on(before: str | None, today: date | None) -> bool:
-    """``before`` 这一天是否已经到期（当天或更早）。
+def _expired_on(before: str | None, now: datetime | None = None) -> bool:
+    """``before`` 这个到期**时刻**是否已经到了（按面板时区比到分钟）。
 
     为什么要单独判：1cehost 的到期页在「已到期」时同样会弹限制提示/时间不变。
     旧逻辑把它一并当「未到续期窗口」→ SKIPPED → 静默 → 报「状态良好（剩 0 天）」
     的假成功（2026-11-23 实盘：到期 11-23 18:03，日志却打 🟢 状态良好）。
     已到期却续不上，是失败，不是常态。
 
-    只比日期、不比时刻：面板时区未确认（波兰站），按天比能把时区误差
-    （±8h）压到不影响判断。
+    ⚠️ 2026-12-03 订正（run #1018 误报）：**原来只比日期**（``b.date() <= today``）。
+    但 ``before`` 是面板时区(+8)的本地时刻，``date.today()`` 是 runner 的 UTC 日期
+    —— 于是「今天晚些时候才到期」一律被判成「已到期」：
+    到期 12-03 12:03（北京）跑在 12-03 02:07Z，两边日期都是 12-03 ⇒ 判已到期 ⇒
+    点击被拒（本来就该被拒，站方机制是必须先过期）⇒ 误报 FAILED；
+    跨过 2h 闸门后每小时连红，直到真到期那轮才恢复。
+    现在按时刻比：**剩余小时数 <= 0 才算已到期**，与「点不点」的闸门共用同一个
+    ``_hours_until`` 口径（面板时区、按分钟），不再有「日期相同就算过期」的歧义。
     """
     # ── 站点机制（2026-11-23 实测，11 次取样）：**必须过期之后才能续** ──
     # 不是「窗口提前开」，而是「到期后才能续」：
@@ -364,23 +379,26 @@ def _expired_on(before: str | None, today: date | None) -> bool:
     # 任何 cron 排队迟到（GHA 免费 runner 很常见，能迟几小时）就会直接过期几小时。
     # 所以「贴着 0 天」是这套方案的正常稳态，不是异常；
     # 真正要告警的只有一件事：**已过期了还没续上**。
-    b = parse_expiry_dt(before)
-    if b is None:
+    remain = _hours_until(before, now)
+    if remain is None:
         return False
-    return b.date() <= (today or date.today())
+    return remain <= 0
 
 
 def decide(before: str | None, after: str | None, *,
            limited_before: bool = False, limited_after: bool = False,
            lo: int = EXTEND_MIN_S, hi: int = EXTEND_MAX_S,
-           today: date | None = None) -> tuple[Outcome, str]:
+           now: datetime | None = None) -> tuple[Outcome, str]:
     """点击前后的观测 → ``(结论, 说明)``。
 
     抽成纯函数是为了把「红框出现在点击前还是点击后」「到期时间读不到」
     「时间没变」「时间跳了几天」这些组合全都能离线测一遍 —— 浏览器里的分支
     靠人工点不出来。
 
-    ``today`` 只给测试注入用；默认取系统当天。
+    ``now`` 只给测试注入用：面板时区(PANEL_TZ_OFFSET_H)的朴素 datetime，
+    默认取 ``_panel_now()``（真实时钟换算到面板时区）。**别再传 date**：
+    只到「天」的粒度分不出「今天晚些才到期」和「今天早就该续了」，
+    那正是 run #1018 误报的成因。
 
     判定铁律：**必须拿到新的到期日、且确实变晚（``extend_ok``）才算续上。**
     「已到期但没变」一律按失败报出去，不许落进静默分支。
@@ -405,7 +423,7 @@ def decide(before: str | None, after: str | None, *,
         # 「面板要求到期后才能续」只解释了「未到期时弹限制」；已到期还弹就是异常 ——
         # 该续却没续上，报 FAILED，否则同样是「静默烂到删机」的假成功（实测复现：
         # before=今天、limited_before=True 旧版返回 SKIPPED/job 不红/TG 静默）。
-        if _expired_on(before, today):
+        if _expired_on(before, now):
             return (Outcome.FAILED,
                     f"已到期（{fmt_exp(before)}）但点击前就被拒绝续期（限制提示仍在），"
                     "续期未生效 —— 这是异常，需人工进面板确认")
@@ -413,13 +431,13 @@ def decide(before: str | None, after: str | None, *,
     if extend_ok(before, after, lo=lo, hi=hi):
         return Outcome.RENEWED, ""
     if limited_after:
-        if _expired_on(before, today):
+        if _expired_on(before, now):
             return (Outcome.FAILED,
                     f"已到期（{fmt_exp(before)}）却仍弹限制提示，续期未生效 —— "
                     "这不是「未到可续期时点」，是异常（该续却没续上），需人工进面板确认")
         return Outcome.SKIPPED, "未到可续期时点（点击后弹出限制提示，属预期：面板要求到期后才能续）"
     if before and after and before == after:
-        if _expired_on(before, today):
+        if _expired_on(before, now):
             return (Outcome.FAILED,
                     f"已到期（{fmt_exp(before)}）但到期时间没变，续期未生效 —— "
                     "这是异常（该续却没续上），需人工处理")
@@ -724,7 +742,7 @@ def run_browser() -> RunResult:
         if has_limit_notice(source, strong_only=True):
             # 2026-11-23：点前限制同样分两档 —— 已到期还弹限制 = 异常，必须告警。
             # 这条以前无条件 SKIPPED，等于绕过 decide() 的判定，是第二个假成功入口。
-            if _expired_on(before, None):
+            if _expired_on(before):
                 return RunResult(
                     Outcome.FAILED,
                     f"已到期（{fmt_exp(before)}）但点击前就被拒绝续期（限制提示仍在），"
