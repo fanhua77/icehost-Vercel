@@ -663,9 +663,11 @@ def main() -> int:
          "未到可续期时点（点击后弹出限制提示，属预期：面板要求到期后才能续）")
 
     # ─────────────────────── [B7b] 已到期却续不上 = 失败（2026-11-23 实盘回归）
+    # 2026-12-03：判据补了「过期后放行空档」（见 [B7d]），所以这里的「已到期」取样点
+    # 必须选在空档**之外**，否则测的是空档而不是失败。
     c.section("[B7b] 已到期必须报失败，不许落进静默的 SKIPPED")
-    EXP = "2026-11-23 18:03"          # 实盘那天的到期时刻（面板时区）
-    LATE = _dtm(2026, 11, 23, 18, 30)  # 已过点 27 分钟
+    EXP = "2026-11-23 18:03"           # 实盘那天的到期时刻（面板时区）
+    LATE = _dtm(2026, 11, 23, 19, 40)  # 已过点 1 小时 37 分钟（> 60 分钟空档）
     EARLY = _dtm(2026, 11, 23, 17, 0)  # 还差 1 小时
     for label, kwargs in [
         ("已到期 + 点击后红框", dict(before=EXP, after=EXP,
@@ -697,7 +699,10 @@ def main() -> int:
     c.eq("同一天但时刻未到（到期 00:30 / 跑在 00:05）→ skipped", got, O.SKIPPED)
     got, _ = dc(before="2026-11-23 00:30", after="2026-11-23 00:30",
                 limited_after=True, now=_dtm(2026, 11, 23, 1, 0))
-    c.eq("同一天且已过点（到期 00:30 / 跑在 01:00）→ failed", got, O.FAILED)
+    c.eq("同一天且刚过点 30 分钟（仍在空档）→ skipped", got, O.SKIPPED)
+    got, _ = dc(before="2026-11-23 00:30", after="2026-11-23 00:30",
+                limited_after=True, now=_dtm(2026, 11, 23, 2, 30))
+    c.eq("同一天且已出空档（到期 00:30 / 跑在 02:30）→ failed", got, O.FAILED)
 
     c.check("_expired_on：差 1 分钟不算到期",
             mod._expired_on("2026-11-23 18:03", _dtm(2026, 11, 23, 18, 2)) is False)
@@ -707,6 +712,39 @@ def main() -> int:
             mod._expired_on(None) is False)
     c.check("_expired_on：默认取面板时钟（不传 now 也不炸）",
             isinstance(mod._expired_on(EXP), bool))
+
+    # ─────────── [B7d] 2026-12-03 回归：过期后的「放行空档」不是失败
+    # 实测两笔：到期 06:03 → 23:07Z（过期 +64 分钟）续上了；到期 12:03 → 04:07Z
+    # （过期 +4 分钟）点击仍被拒。空档期内被拒 = 站点节奏，报 SKIPPED；出空档才 FAILED。
+    c.section("[B7d] 过期后放行空档：空档内被拒 → skipped，出空档 → failed")
+    EXP2 = "2026-12-03 12:03"
+    for label, now_, want in [
+        ("过期 +4 分钟（run 47032805135 实盘）", _dtm(2026, 12, 3, 12, 7), O.SKIPPED),
+        ("过期 +27 分钟", _dtm(2026, 12, 3, 12, 30), O.SKIPPED),
+        ("过期 +59 分钟", _dtm(2026, 12, 3, 13, 2), O.SKIPPED),
+        ("过期 +61 分钟", _dtm(2026, 12, 3, 13, 4), O.FAILED),
+        ("过期 +1 小时 4 分（run 46991581968 那次成功的时点，若还没续上则失败）",
+         _dtm(2026, 12, 3, 13, 7), O.FAILED),
+        ("过期 +2 小时", _dtm(2026, 12, 3, 14, 3), O.FAILED),
+    ]:
+        got, detail = dc(before=EXP2, after=EXP2, limited_after=True, now=now_)
+        c.eq(f"{label} → {want.value}", got, want)
+        if want is O.SKIPPED:
+            c.check(f"{label} 的说明点明「空档」", "空档" in detail)
+
+    c.check("空档内仍真拿到 +6h → 算续上（空档不吞真成功）",
+            dc(before=EXP2, after="2026-12-03 18:03", now=_dtm(2026, 12, 3, 12, 7))[0]
+            is O.RENEWED)
+    c.check("_within_renew_grace：过期 59 分钟 → True",
+            mod._within_renew_grace(EXP2, _dtm(2026, 12, 3, 13, 2)) is True)
+    c.check("_within_renew_grace：过期 61 分钟 → False",
+            mod._within_renew_grace(EXP2, _dtm(2026, 12, 3, 13, 4)) is False)
+    c.check("_within_renew_grace：未到期 → True（空档只管过期后的那一段）",
+            mod._within_renew_grace(EXP2, _dtm(2026, 12, 3, 12, 0)) is True)
+    c.check("_within_renew_grace：读不到到期时间 → False（无从谈空档）",
+            mod._within_renew_grace(None) is False)
+    c.check("ICEHOST_RENEW_GRACE_MIN=0 → 过期即失败（可退回严格口径）",
+            mod._within_renew_grace(EXP2, _dtm(2026, 12, 3, 12, 7), grace_min=0) is False)
     c.check("只有 FAILED 才让 job 红", not O.UNKNOWN.is_error and not O.SKIPPED.is_error
             and O.FAILED.is_error)
 
@@ -1107,8 +1145,8 @@ def main() -> int:
         c.check(f"workflow 传了 {name}", name in env_names)
     c.eq("workflow 没漏传矩阵变量", sorted(env_names),
          sorted(["ICEHOST_ACCOUNT_NAME", "ICEHOST_SERVER_URL", "ICEHOST_COOKIES",
-                 "ICEHOST_EMAIL", "ICEHOST_PASSWORD", "TG_BOT_TOKEN",
-                 "TG_CHAT_ID", "DRY_RUN", "NODE_LINK"]))
+                 "ICEHOST_EMAIL", "ICEHOST_PASSWORD", "ICEHOST_RENEW_GRACE_MIN",
+                 "TG_BOT_TOKEN", "TG_CHAT_ID", "DRY_RUN", "NODE_LINK"]))
 
     # ★ 实盘 #241：迁移时把原 workflow 代理 step 上的 NODE_LINK 丢了，
     #   上游 installer 取到空值 → 静默退直连 → 出口 IP 被面板 WAF 拦。
