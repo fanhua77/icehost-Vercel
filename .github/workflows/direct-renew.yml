@@ -45,7 +45,7 @@ jobs:
   renew:
     name: Renew ${{ matrix.account }}
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     # 同一账号的两次运行不重叠：浏览器启动 + 过盾要几分钟，撞在一起容易被面板
     # 当成异常流量。cancel-in-progress=false 让后来的排队而不是掐掉前一个。
     concurrency:
