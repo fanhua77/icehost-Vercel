@@ -91,6 +91,11 @@ jobs:
           ICEHOST_COOKIES: ${{ matrix.account == '01' && secrets.ICEHOST_COOKIES || secrets.ICEHOST_COOKIES_02 }}
           ICEHOST_EMAIL: ${{ matrix.account == '01' && secrets.ICEHOST_EMAIL || secrets.ICEHOST_EMAIL_02 }}
           ICEHOST_PASSWORD: ${{ matrix.account == '01' && secrets.ICEHOST_PASSWORD || secrets.ICEHOST_PASSWORD_02 }}
+          # 2026-12-03：过期后「面板还没放行」的空档（分钟）。实测过期 +4 分钟点击仍被拒
+          # （run 47032805135），+64 分钟才续上（run 46991581968），所以这段里的「没续上」
+          # 报 SKIPPED（说明里带过期分钟数），出了空档还没续上才 FAILED。
+          # 想退回「过期即失败」的严格口径：设 "0"。
+          ICEHOST_RENEW_GRACE_MIN: "60"
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
           # 2026-11-23：原先这里传 ICEHOST_NEAR_EXPIRY_S="7200"（剩 ≤2h 算临近到期）。
@@ -111,7 +116,8 @@ jobs:
 #
 #   主机     159.13.38.22（大阪 VPS，Debian 10，root）
 #   脚本     /root/.config/scripts/1cehost-dispatch.sh      chmod 700 root:root
-#   crontab  */30 * * * * /root/.config/scripts/1cehost-dispatch.sh
+#   crontab  7 * * * * /root/.config/scripts/1cehost-dispatch.sh
+#            （2026-12-03 大D 上机核对：就是每小时第 7 分钟；此前的 */30 是旧文档）
 #   凭据     /root/.config/1cehost-token                    chmod 600 root:root
 #            脚本内 `TOKEN=$(cat ...)` 引用；不进命令行、不打印、不进日志
 #   日志     /var/log/1cehost-dispatch.log                  chmod 600
