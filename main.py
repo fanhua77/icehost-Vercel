@@ -95,6 +95,18 @@ REFRESH_WAIT_S = env.get_int("ICEHOST_REFRESH_WAIT_S", 5)
 #: 红框「不能续期，下一次在 6 小时后」，整轮白耗 116 秒，一天 24 次。
 RENEW_WINDOW_H = env.get_int("ICEHOST_RENEW_WINDOW_H", 2)
 
+#: 到期之后、面板真正放行续期之间还有一段空档（**快到期的 0 分钟不等于能续**）。
+#: 2026-12-03 复盘的两次实测把这层空档量出来了：
+#:   · 到期 12-03 06:03（北京）→ 23:07Z（=07:07 北京，过期 +64 分钟）点击成功，
+#:     06:03 → 12:03（run 46991581968，renewed）；
+#:   · 到期 12-03 12:03（北京）→ 04:07Z（=12:07 北京，过期 +4 分钟）点击**仍被拒**，
+#:     时间不变（run 47032805135）。
+#: 11-23 那 11 次取样同样是「成功都在过期 1–3.5 小时」，没有一次是过期几分钟就成。
+#: 所以「已过期 + 点击后时间没变」在过期初期是**预期内**，不是失败；只有走出了这段
+#: 空档还没续上才是真失败（那时才该红、才该打扰人）。
+#: 取 60 分钟 = 实测最早成功点(+64 分钟)的下沿；设 0 可退回「过期即失败」的严格口径。
+RENEW_GRACE_MIN = env.get_int("ICEHOST_RENEW_GRACE_MIN", 60)
+
 #: 面板显示的到期时间是哪个时区（小时偏移，默认 +8 = 北京时间），不是波兰 CET。
 #: 依据：11-23 19:05 那次续期成功时，面板到期时间记 11-23 18:03。
 #: 按 CET(+1) 算当时还没到期、本该被拒；按 UTC+8 算已过期 1 小时，与「成功」吻合。
@@ -363,6 +375,11 @@ def _expired_on(before: str | None, now: datetime | None = None) -> bool:
     跨过 2h 闸门后每小时连红，直到真到期那轮才恢复。
     现在按时刻比：**剩余小时数 <= 0 才算已到期**，与「点不点」的闸门共用同一个
     ``_hours_until`` 口径（面板时区、按分钟），不再有「日期相同就算过期」的歧义。
+
+    ⚠️ 2026-12-03 再补（run 47032805135）：**过期 ≠ 立刻能续**。到期 12:03:19 的机器
+    在 12:07（过期 +4 分钟）点击仍被拒、到期时间没变；而 11-23 的 11 次成功全部落在
+    过期 1–3.5 小时。所以「已过期 + 时间没变」还要再过一道 ``_within_renew_grace``：
+    过期后的放行空档内（默认 60 分钟）算预期、报 SKIPPED；走出空档还没续上才 FAILED。
     """
     # ── 站点机制（2026-11-23 实测，11 次取样）：**必须过期之后才能续** ──
     # 不是「窗口提前开」，而是「到期后才能续」：
@@ -383,6 +400,31 @@ def _expired_on(before: str | None, now: datetime | None = None) -> bool:
     if remain is None:
         return False
     return remain <= 0
+
+
+def _within_renew_grace(before: str | None, now: datetime | None = None,
+                        *, grace_min: int = RENEW_GRACE_MIN) -> bool:
+    """已过期，但还没走出「面板还没放行」的那段空档（``RENEW_GRACE_MIN`` 分钟）。
+
+    只在 ``_expired_on`` 为真时才有意义：这里 ``True`` = 过期时间还不够长，
+    点击被拒是站点节奏（见 ``RENEW_GRACE_MIN`` 的实测），属于预期；
+    ``False`` = 已经过期超过空档还被拒，才是真失败。``grace_min<=0`` 时恒为
+    ``False``，等于退回「过期即失败」的严格口径。
+    """
+    remain = _hours_until(before, now)
+    if remain is None:
+        return False
+    return remain > -(abs(grace_min) / 60)
+
+
+def _grace_detail(before: str | None, now: datetime | None = None) -> str:
+    """空档期内被拒时的说明：把「过期多久、还要等多久」写成可核的数字。"""
+    remain = _hours_until(before, now)
+    expired_h = abs(remain) if remain is not None else 0.0
+    wait_min = max(0.0, RENEW_GRACE_MIN - expired_h * 60)
+    return (f"刚过期 {expired_h * 60:.0f} 分钟，仍在面板放行空档内"
+            f"（实测过期后约 {RENEW_GRACE_MIN} 分钟才允许续，最早一次成功在 +64 分钟）"
+            f"—— 本轮被拒属预期，约 {wait_min:.0f} 分钟后再点")
 
 
 def decide(before: str | None, after: str | None, *,
@@ -424,6 +466,8 @@ def decide(before: str | None, after: str | None, *,
         # 该续却没续上，报 FAILED，否则同样是「静默烂到删机」的假成功（实测复现：
         # before=今天、limited_before=True 旧版返回 SKIPPED/job 不红/TG 静默）。
         if _expired_on(before, now):
+            if _within_renew_grace(before, now):
+                return Outcome.SKIPPED, _grace_detail(before, now)
             return (Outcome.FAILED,
                     f"已到期（{fmt_exp(before)}）但点击前就被拒绝续期（限制提示仍在），"
                     "续期未生效 —— 这是异常，需人工进面板确认")
@@ -432,12 +476,16 @@ def decide(before: str | None, after: str | None, *,
         return Outcome.RENEWED, ""
     if limited_after:
         if _expired_on(before, now):
+            if _within_renew_grace(before, now):
+                return Outcome.SKIPPED, _grace_detail(before, now)
             return (Outcome.FAILED,
                     f"已到期（{fmt_exp(before)}）却仍弹限制提示，续期未生效 —— "
                     "这不是「未到可续期时点」，是异常（该续却没续上），需人工进面板确认")
         return Outcome.SKIPPED, "未到可续期时点（点击后弹出限制提示，属预期：面板要求到期后才能续）"
     if before and after and before == after:
         if _expired_on(before, now):
+            if _within_renew_grace(before, now):
+                return Outcome.SKIPPED, _grace_detail(before, now)
             return (Outcome.FAILED,
                     f"已到期（{fmt_exp(before)}）但到期时间没变，续期未生效 —— "
                     "这是异常（该续却没续上），需人工处理")
@@ -742,12 +790,16 @@ def run_browser() -> RunResult:
         if has_limit_notice(source, strong_only=True):
             # 2026-11-23：点前限制同样分两档 —— 已到期还弹限制 = 异常，必须告警。
             # 这条以前无条件 SKIPPED，等于绕过 decide() 的判定，是第二个假成功入口。
-            if _expired_on(before):
+            if _expired_on(before) and not _within_renew_grace(before):
                 return RunResult(
                     Outcome.FAILED,
                     f"已到期（{fmt_exp(before)}）但点击前就被拒绝续期（限制提示仍在），"
                     "续期未生效 —— 这是异常，需人工进面板确认",
                     expire=before, shot=_shoot(sb, shot))
+            if _expired_on(before):
+                # 刚过期、还在放行空档里：不算异常，本轮不点（下一轮再试）。
+                return RunResult(Outcome.SKIPPED, _grace_detail(before),
+                                 expire=before, shot=_shoot(sb, shot))
             return RunResult(Outcome.SKIPPED,
                              "未到可续期时点（面板要求到期后才能续）",
                              expire=before, shot=_shoot(sb, shot))
