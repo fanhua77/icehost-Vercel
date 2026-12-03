@@ -405,30 +405,15 @@ def scenario(mod, *, pages, **sb_kwargs):
     return result, fake, buf.getvalue()
 
 
-class _FakeToday:
-    """把 main 里的 `date.today()` 往前挪几天。
-
-    为的是造「到期日就是今天、但时刻还没到」的页面：`_expired_on` 只比日期
-    （面板时区未定，按天比是刻意的），所以真实时钟下「还差 1 小时到期」会被
-    当成「已到期」。要测「未到窗口」这条常态路径，就得把「今天」挪到昨天。
-    """
-
-    def __init__(self, days_ago: int = 1) -> None:
-        self.days_ago = days_ago
-
-    def today(self):
-        from datetime import date, timedelta
-        return date.today() - timedelta(days=self.days_ago)
-
-
 def scenario_before_expiry(mod, *, pages, **sb_kwargs):
-    """同 scenario()，但把「今天」当成昨天（页面日期还在未来）。"""
-    real = mod.date
-    mod.date = _FakeToday()
-    try:
-        return scenario(mod, pages=pages, **sb_kwargs)
-    finally:
-        mod.date = real
+    """同 scenario()。2026-12-03 起**不再拨时钟**。
+
+    旧版靠把 `date.today()` 挪到昨天，才能让「今天晚些才到期」不被 `_expired_on`
+    误判成已到期 —— 那正好是 run #1018 的 bug 本体。判据改成按时刻比之后，
+    「到期时间落在未来」本身就足以走 SKIPPED，不需要伪造时钟。
+    名字保留只是不想改那四处调用点。
+    """
+    return scenario(mod, pages=pages, **sb_kwargs)
 
 
 # ----------------------------------------------------------------- 主流程
@@ -645,28 +630,28 @@ def main() -> int:
     dc = mod.decide
     O = mod.Outcome
 
-    # 下面这批用固定日期 2026-10-02 的**未来**视角（today=10-01）跑，
-    # 才能测「未到窗口」的常态；否则 2026-10-02 早就过期了，
-    # 会被 _expired_on 判成「已到期」而落进 FAILED（见 [B7b] 的实盘回归）。
-    from datetime import date as _date
-    FUT = _date(2026, 10, 1)
+    # 下面这批用固定时刻 2026-10-01 12:00 的**未来**视角跑，测「未到续期窗口」的常态。
+    # 2026-12-03：判据从「比日期」改成「比时刻」，注入参数也从 `today=date` 换成
+    # `now=datetime`（面板时区、朴素 datetime）—— date 粒度分不出「今天晚些才到期」。
+    from datetime import datetime as _dtm
+    _NOW = _dtm(2026, 10, 1, 12, 0)
 
     cases = [
         ("点击前已有红框", dict(before="2026-10-02 12:03", after="2026-10-02 12:03",
-                                limited_before=True, today=FUT), O.SKIPPED),
-        ("正常 +6h", dict(before="2026-10-02 12:03", after="2026-10-02 18:03", today=FUT), O.RENEWED),
+                                limited_before=True, now=_NOW), O.SKIPPED),
+        ("正常 +6h", dict(before="2026-10-02 12:03", after="2026-10-02 18:03", now=_NOW), O.RENEWED),
         ("点击后红框", dict(before="2026-10-02 12:03", after="2026-10-02 12:03",
-                            limited_after=True, today=FUT), O.SKIPPED),
+                            limited_after=True, now=_NOW), O.SKIPPED),
         ("时间没变（无红框）", dict(before="2026-10-02 12:03", after="2026-10-02 12:03",
-                                   today=FUT), O.SKIPPED),
+                                   now=_NOW), O.SKIPPED),
         # 2026-11-23：这三类以前是 UNKNOWN（不红 job = 等于静默），现在一律 FAILED。
         # 老板要求：日期没变或读不到，一律报 failure 并告警，不许拿「没报错」当成功。
-        ("时间跳了几天", dict(before="2026-10-02 12:03", after="2026-10-05 12:03", today=FUT), O.FAILED),
-        ("读不到 before", dict(before=None, after="2026-10-02 18:03", today=FUT), O.FAILED),
-        ("读不到 after", dict(before="2026-10-02 12:03", after=None, today=FUT), O.FAILED),
-        ("两个都读不到", dict(before=None, after=None, today=FUT), O.FAILED),
+        ("时间跳了几天", dict(before="2026-10-02 12:03", after="2026-10-05 12:03", now=_NOW), O.FAILED),
+        ("读不到 before", dict(before=None, after="2026-10-02 18:03", now=_NOW), O.FAILED),
+        ("读不到 after", dict(before="2026-10-02 12:03", after=None, now=_NOW), O.FAILED),
+        ("两个都读不到", dict(before=None, after=None, now=_NOW), O.FAILED),
         ("+6h 且点击后有红框（矛盾）→ 以数值为准", dict(
-            before="2026-10-02 12:03", after="2026-10-02 18:03", limited_after=True, today=FUT), O.RENEWED),
+            before="2026-10-02 12:03", after="2026-10-02 18:03", limited_after=True, now=_NOW), O.RENEWED),
     ]
     for label, kwargs, want in cases:
         got, detail = dc(**kwargs)
@@ -674,29 +659,54 @@ def main() -> int:
 
     c.eq("点击后红框的说明带原因",
          dc(before="2026-10-02 12:03", after="2026-10-02 12:03",
-            limited_after=True, today=FUT)[1],
+            limited_after=True, now=_NOW)[1],
          "未到可续期时点（点击后弹出限制提示，属预期：面板要求到期后才能续）")
 
     # ─────────────────────── [B7b] 已到期却续不上 = 失败（2026-11-23 实盘回归）
     c.section("[B7b] 已到期必须报失败，不许落进静默的 SKIPPED")
-    TODAY = _date(2026, 11, 23)      # 实盘那天：到期 11-23 18:03，点击弹限制、日期没变
+    EXP = "2026-11-23 18:03"          # 实盘那天的到期时刻（面板时区）
+    LATE = _dtm(2026, 11, 23, 18, 30)  # 已过点 27 分钟
+    EARLY = _dtm(2026, 11, 23, 17, 0)  # 还差 1 小时
     for label, kwargs in [
-        ("已到期 + 点击后红框", dict(before="2026-11-23 18:03", after="2026-11-23 18:03",
-                                     limited_after=True, today=TODAY)),
-        ("已到期 + 日期没变", dict(before="2026-11-23 18:03", after="2026-11-23 18:03",
-                                   today=TODAY)),
+        ("已到期 + 点击后红框", dict(before=EXP, after=EXP,
+                                     limited_after=True, now=LATE)),
+        ("已到期 + 日期没变", dict(before=EXP, after=EXP, now=LATE)),
         ("已过期多日 + 红框", dict(before="2026-11-20 09:00", after="2026-11-20 09:00",
-                                   limited_after=True, today=TODAY)),
+                                   limited_after=True, now=LATE)),
+        ("已到期 + 点前就被拒", dict(before=EXP, after=EXP,
+                                     limited_before=True, now=LATE)),
     ]:
         got, detail = dc(**kwargs)
         c.eq(f"{label} → failed", got, O.FAILED)
         c.check(f"{label} 的说明点明「已到期」", "已到期" in detail)
 
     c.check("已到期但真拿到 +6h → 仍算续上",
-            dc(before="2026-11-23 18:03", after="2026-11-24 00:03", today=TODAY)[0] is O.RENEWED)
-    c.check("当天到期（同一天）也按已到期处理",
-            dc(before="2026-11-23 00:30", after="2026-11-23 00:30",
-               limited_after=True, today=TODAY)[0] is O.FAILED)
+            dc(before=EXP, after="2026-11-24 00:03", now=LATE)[0] is O.RENEWED)
+
+    # ─────────────── [B7c] 2026-12-03 回归：未到点不许判「已到期」（run #1018）
+    # 旧版 `_expired_on` 只比日期：`before` 是面板时区(+8)的本地时刻、`date.today()`
+    # 是 runner 的 UTC 日期，于是「今天晚些才到期」一律被当成已到期 → 点击被拒 →
+    # 误报 FAILED。实测 #1018（02:07Z，到期 12-03 12:03 北京）连红两轮。
+    c.section("[B7c] 未到点被判已到期 → 误报（run #1018 回归）")
+    got, detail = dc(before=EXP, after=EXP, limited_after=True, now=EARLY)
+    c.eq("未到点（差 1h）+ 点击后红框 → skipped", got, O.SKIPPED)
+    c.check("  说明写明「未到可续期时点」", "未到可续期时点" in detail)
+
+    got, _ = dc(before="2026-11-23 00:30", after="2026-11-23 00:30",
+                limited_after=True, now=_dtm(2026, 11, 23, 0, 5))
+    c.eq("同一天但时刻未到（到期 00:30 / 跑在 00:05）→ skipped", got, O.SKIPPED)
+    got, _ = dc(before="2026-11-23 00:30", after="2026-11-23 00:30",
+                limited_after=True, now=_dtm(2026, 11, 23, 1, 0))
+    c.eq("同一天且已过点（到期 00:30 / 跑在 01:00）→ failed", got, O.FAILED)
+
+    c.check("_expired_on：差 1 分钟不算到期",
+            mod._expired_on("2026-11-23 18:03", _dtm(2026, 11, 23, 18, 2)) is False)
+    c.check("_expired_on：过 1 分钟算到期",
+            mod._expired_on("2026-11-23 18:03", _dtm(2026, 11, 23, 18, 4)) is True)
+    c.check("_expired_on：读不到到期时间 → False（照点，不能永远不点）",
+            mod._expired_on(None) is False)
+    c.check("_expired_on：默认取面板时钟（不传 now 也不炸）",
+            isinstance(mod._expired_on(EXP), bool))
     c.check("只有 FAILED 才让 job 红", not O.UNKNOWN.is_error and not O.SKIPPED.is_error
             and O.FAILED.is_error)
 
@@ -965,15 +975,14 @@ def main() -> int:
     sent: list[str] = []
     orig_send = sys.modules["renewkit.notify"].send
     sys.modules["renewkit.notify"].send = lambda text, **k: sent.append(text) or True
-    _real_date = m_quiet.date
-    m_quiet.date = _FakeToday()          # 「今天」挪到昨天：页面日期在未来，才走「未到窗口」
+    # `_limited_fut` 的到期时间本来就是「现在 +1h」。2026-12-03 判据改成按时刻比之后，
+    # 它天然就是「未到窗口」，不必再像旧版那样把 `date.today()` 挪到昨天。
     try:
         buf = io.StringIO()
         with redirect_stdout(buf):
             rc = m_quiet.main()
     finally:
         sys.modules["renewkit.notify"].send = orig_send
-        m_quiet.date = _real_date
     c.eq("SKIPPED → 退出码 0", rc, 0)
     c.eq("SKIPPED → 一条 TG 都不发", len(sent), 0)
 
