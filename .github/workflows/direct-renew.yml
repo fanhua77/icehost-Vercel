@@ -54,7 +54,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        account: ["01", "02"]
+        account: ["01"]
 
     steps:
       - uses: actions/checkout@v7
